@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Karaokê</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 16px/1.4 -apple-system, system-ui, sans-serif; background: #111; color: #eee; }
+  main { max-width: 640px; margin: 0 auto; padding: calc(12px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  #player { aspect-ratio: 16/9; background: #000; border-radius: 10px; overflow: hidden; display: grid; place-items: center; color: #888; }
+  iframe { width: 100%; height: 100%; border: 0; }
+  form { display: flex; gap: 8px; margin: 12px 0; }
+  input[type=url] { flex: 1; min-width: 0; font-size: 16px; padding: 10px; border-radius: 8px; border: 1px solid #444; background: #1c1c1e; color: inherit; }
+  button { font: inherit; font-weight: 600; padding: 10px 16px; border: 0; border-radius: 8px; background: #333; color: #fff; }
+  #mic { width: 100%; padding: 16px; font-size: 18px; background: #0a84ff; }
+  #mic.on { background: #ff453a; }
+  label { display: block; margin-top: 16px; }
+  input[type=range] { width: 100%; }
+  meter { width: 100%; height: 12px; }
+  #status { min-height: 1.4em; color: #ffd60a; }
+  .tip { background: #1c1c1e; border-radius: 10px; padding: 12px; font-size: 14px; color: #bbb; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Karaokê</h1>
+  <div id="player">Cole o link de um vídeo abaixo</div>
+  <form id="load">
+    <input id="url" type="url" placeholder="Link do YouTube" aria-label="Link do YouTube" required>
+    <button>Abrir</button>
+  </form>
+  <button id="mic" type="button">Ligar microfone</button>
+  <p id="status" role="status"></p>
+  <meter id="level" min="0" max="1" value="0" aria-label="Nível do microfone"></meter>
+  <label>Volume da voz <input id="volume" type="range" min="0" max="4" step="0.05" value="1"></label>
+  <label>Eco <input id="echo" type="range" min="0" max="0.7" step="0.01" value="0.2"></label>
+  <p class="tip">
+    <b>Para não ter atraso, ligue o iPhone à TV por cabo</b> (adaptador HDMI) e use o modo jogo da TV.
+    Por Bluetooth ou AirPlay a voz sai atrasada, e a página não consegue corrigir.<br><br>
+    Conecte a TV <b>antes</b> de ligar o microfone e cante longe dela, para não dar microfonia.
+  </p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let audio = null; // { stream, ctx, voice, wet, timer }
+let starting = false;
+let wakeLock = null;
+
+// Aceita youtu.be/ID, watch?v=ID, /shorts/ID, /live/ID e /embed/ID.
+function videoId(text) {
+  let url;
+  try { url = new URL(text.trim()); } catch { return null; }
+  const host = url.hostname.replace(/^(www|m|music)\./, '');
+  let id = null;
+  if (host === 'youtu.be') id = url.pathname.slice(1).split('/')[0];
+  else if (host === 'youtube.com')
+    id = url.searchParams.get('v') || (url.pathname.match(/^\/(?:shorts|live|embed)\/([^/]+)/) || [])[1];
+  return /^[\w-]{11}$/.test(id || '') ? id : null;
+}
+
+$('load').addEventListener('submit', event => {
+  event.preventDefault();
+  const id = videoId($('url').value);
+  if (!id) { $('status').textContent = 'Esse link não parece ser de um vídeo do YouTube.'; return; }
+  const frame = document.createElement('iframe');
+  frame.src = `https://www.youtube.com/embed/${id}?playsinline=1&rel=0`;
+  frame.allow = 'autoplay; encrypted-media; fullscreen';
+  frame.referrerPolicy = 'strict-origin-when-cross-origin';
+  frame.title = 'Vídeo do YouTube';
+  $('player').replaceChildren(frame);
+  $('status').textContent = '';
+});
+
+// Linear até 0,8; acima disso comprime sem passar de 1,0.
+function limit(x) {
+  const a = Math.abs(x);
+  return a <= 0.8 ? x : Math.sign(x) * (0.8 + 0.2 * Math.tanh((a - 0.8) / 0.2));
+}
+
+async function start() {
+  if (!navigator.mediaDevices?.getUserMedia)
+    throw new Error('Abra a página no Safari, por um endereço https://.');
+  // Safari 16.4+: permite tocar e gravar ao mesmo tempo.
+  if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
+  const ctx = new AudioContext({ latencyHint: 'interactive' });
+  let stream;
+  try {
+    await ctx.resume();
+    // Sem processamento de chamada: ele aumenta o atraso e distorce o canto.
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  } catch (error) {
+    ctx.close();
+    throw error;
+  }
+
+  const source = ctx.createMediaStreamSource(stream);
+  const voice = new GainNode(ctx, { gain: +$('volume').value });
+  // O sinal direto vai sem DelayNode nem compressor, para não somar atraso.
+  const headroom = new GainNode(ctx, { gain: 0.25 });
+  const limiter = new WaveShaperNode(ctx, {
+    curve: Float32Array.from({ length: 4097 }, (_, i) => limit((i / 2048 - 1) * 4))
+  });
+  const delay = new DelayNode(ctx, { delayTime: 0.18 });
+  const feedback = new GainNode(ctx, { gain: 0.45 });
+  const wet = new GainNode(ctx, { gain: +$('echo').value });
+  const analyser = new AnalyserNode(ctx, { fftSize: 8192 });
+
+  source.connect(analyser);
+  source.connect(voice).connect(headroom).connect(limiter).connect(ctx.destination);
+  voice.connect(delay).connect(wet).connect(headroom);
+  delay.connect(feedback).connect(delay);
+
+  const samples = new Float32Array(analyser.fftSize);
+  const timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(samples);
+    $('level').value = samples.reduce((peak, s) => Math.max(peak, Math.abs(s)), 0);
+  }, 100);
+
+  audio = { stream, ctx, voice, wet, timer };
+  stream.getAudioTracks()[0].addEventListener('ended', () => stop('O microfone foi interrompido.'));
+}
+
+function stop(message = '') {
+  if (!audio) return;
+  clearInterval(audio.timer);
+  audio.stream.getTracks().forEach(track => track.stop());
+  audio.ctx.close();
+  audio = null;
+  if (navigator.audioSession) navigator.audioSession.type = 'auto';
+  wakeLock?.release().catch(() => {});
+  wakeLock = null;
+  $('level').value = 0;
+  render(message);
+}
+
+function render(message) {
+  $('mic').textContent = audio ? 'Desligar microfone' : 'Ligar microfone';
+  $('mic').classList.toggle('on', !!audio);
+  $('status').textContent = message;
+}
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+}
+
+$('mic').addEventListener('click', async () => {
+  if (audio) return stop();
+  if (starting) return;
+  starting = true;
+  try {
+    await start();
+    render('Microfone ligado. Se o vídeo pausou, toque em play.');
+    keepAwake();
+  } catch (error) {
+    render(error.name === 'NotAllowedError'
+      ? 'Permita o microfone para este site nos ajustes do Safari.'
+      : 'Não foi possível ligar o microfone. ' + error.message);
+  } finally {
+    starting = false;
+  }
+});
+
+$('volume').addEventListener('input', e => { if (audio) audio.voice.gain.value = +e.target.value; });
+$('echo').addEventListener('input', e => { if (audio) audio.wet.gain.value = +e.target.value; });
+
+// O iOS suspende o áudio ao sair do app (ligação, bloqueio de tela): retoma na volta.
+function resume() {
+  if (audio && audio.ctx.state !== 'running') audio.ctx.resume();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && audio) { resume(); keepAwake(); }
+});
+document.addEventListener('pointerdown', resume);
+</script>
+</body>
+</html>
